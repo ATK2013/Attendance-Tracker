@@ -19,4 +19,12 @@
  * (These values are not secret — security comes from the Firestore rules in
  * firestore.rules.)
  */
-window.FIREBASE_CONFIG = null;
+window.FIREBASE_CONFIG = {
+  apiKey: "AIzaSyCKG1er6lviJSn2V9GBm2XPtF-dRECtF_E",
+  authDomain: "attendance-38870.firebaseapp.com",
+  projectId: "attendance-38870",
+  storageBucket: "attendance-38870.firebasestorage.app",
+  messagingSenderId: "371960460089",
+  appId: "1:371960460089:web:706e3994bdf180de74eee8",
+  measurementId: "G-DHPET2BQ81"
+};
