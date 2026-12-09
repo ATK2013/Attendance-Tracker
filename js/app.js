@@ -164,9 +164,6 @@
       }
     });
 
-    $("#mode-badge").innerHTML = Store.mode === "firebase"
-      ? "🔒 <b>Connected to Firebase</b> — your register is saved securely in the cloud."
-      : "✨ <b>Demo mode</b> — data is saved in this browser only. Connect Firebase to sync across devices.";
     $("#year").textContent = new Date().getFullYear();
   }
 

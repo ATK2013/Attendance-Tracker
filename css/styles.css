@@ -166,8 +166,6 @@ input { font: inherit; color: inherit; }
 .form-error { min-height: 1.2em; margin: -2px 0 0; color: var(--absent); font-size: .86rem; font-weight: 600; }
 .form-error.ok { color: var(--present); }
 
-.mode-badge { margin: 18px 0 0; padding: 10px 12px; border-radius: 12px; font-size: .8rem; color: var(--ink-2); background: var(--gemini-soft); text-align: center; }
-.mode-badge b { font-weight: 700; }
 
 /* ---------- App layout ---------- */
 .app { min-height: 100vh; animation: fade .4s var(--ease); }
