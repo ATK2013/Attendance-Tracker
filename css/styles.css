@@ -166,6 +166,14 @@ input { font: inherit; color: inherit; }
 .form-error { min-height: 1.2em; margin: -2px 0 0; color: var(--absent); font-size: .86rem; font-weight: 600; }
 .form-error.ok { color: var(--present); }
 
+.google-area { margin-top: 14px; }
+.divider { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: .8rem; font-weight: 600; margin-bottom: 14px; }
+.divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line-2); }
+.btn-google { background: #fff; color: var(--ink); border: 1px solid var(--line-2); box-shadow: 0 1px 2px rgba(18,38,27,.05); }
+.btn-google:hover { background: #fff; border-color: rgba(122,128,242,.45); box-shadow: 0 8px 20px -12px rgba(60,70,160,.45); transform: translateY(-1px); }
+.btn-google .g-logo { width: 20px; height: 20px; stroke: none; }
+.btn-google .spinner { border-color: rgba(18,38,27,.15); border-top-color: var(--g-indigo); }
+
 
 /* ---------- App layout ---------- */
 .app { min-height: 100vh; animation: fade .4s var(--ease); }
