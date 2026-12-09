@@ -86,6 +86,10 @@
         throw authError("local/no-reset");
       },
 
+      async signInWithGoogle() {
+        throw authError("local/no-google");
+      },
+
       newId,
 
       async load(uid) {
@@ -144,6 +148,17 @@
       async signOut() { await A.signOut(auth); },
 
       async resetPassword(email) { await A.sendPasswordResetEmail(auth, email); },
+
+      async signInWithGoogle() {
+        const provider = new A.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
+        const cred = await A.signInWithPopup(auth, provider);
+        const u = cred.user;
+        // Keep a profile document for the teacher (merge so nothing is overwritten).
+        F.setDoc(F.doc(db, "users", u.uid), {
+          name: u.displayName || "", email: u.email || "", lastLoginAt: F.serverTimestamp(),
+        }, { merge: true }).catch((e) => console.warn("Profile save failed", e));
+      },
 
       newId(uid) {
         return F.doc(F.collection(db, "users", uid, "students")).id;

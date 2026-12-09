@@ -92,6 +92,10 @@
     "auth/operation-not-allowed": "Email/password sign-in isn't enabled in Firebase yet (see FIREBASE_SETUP.md).",
     "auth/missing-email": "Enter your email above first.",
     "local/no-reset": "Password reset needs Firebase. In demo mode, just create a new account.",
+    "local/no-google": "Google sign-in needs Firebase to be connected.",
+    "auth/popup-blocked": "Your browser blocked the Google pop-up. Please allow pop-ups for this site and try again.",
+    "auth/unauthorized-domain": "This website isn't authorised for login yet. Add its domain in Firebase → Authentication → Settings → Authorized domains.",
+    "auth/account-exists-with-different-credential": "An account with this email already exists. Sign in with your email and password instead.",
   };
   const authMessage = (err) => AUTH_MESSAGES[err && err.code] || (err && err.message) || "Something went wrong.";
 
@@ -148,6 +152,21 @@
         }
       } catch (err) {
         setAuthError(authMessage(err));
+      } finally {
+        btn.classList.remove("loading");
+      }
+    });
+
+    $("#google-area").hidden = Store.mode !== "firebase";
+    $("#google-btn").addEventListener("click", async () => {
+      const btn = $("#google-btn");
+      btn.classList.add("loading");
+      setAuthError("");
+      try {
+        await Store.signInWithGoogle();
+      } catch (err) {
+        const quiet = ["auth/popup-closed-by-user", "auth/cancelled-popup-request"];
+        if (!quiet.includes(err && err.code)) setAuthError(authMessage(err));
       } finally {
         btn.classList.remove("loading");
       }
