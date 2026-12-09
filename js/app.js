@@ -1,0 +1,564 @@
+/*
+ * Atharv Gurukul Attendance — app logic
+ */
+(function () {
+  "use strict";
+
+  const Store = window.Store;
+  const RISK_THRESHOLD = 75;   // % below which a student "needs attention"
+  const RISK_MIN_DAYS = 3;     // ignore students with fewer marked days
+
+  /* ---------- Tiny helpers ---------- */
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  const pad = (n) => String(n).padStart(2, "0");
+  const toISO = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const fromISO = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+  const todayISO = () => toISO(new Date());
+  const shiftISO = (s, days) => { const d = fromISO(s); d.setDate(d.getDate() + days); return toISO(d); };
+  const prettyDate = (s) => fromISO(s).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+
+  const initials = (name) => name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase() || "?";
+  const AVATAR_GRADIENTS = [
+    ["#4f8ff7", "#7a80f2"], ["#7a80f2", "#a46be6"], ["#34c08a", "#4f8ff7"],
+    ["#a46be6", "#d77aa6"], ["#22b39b", "#34c08a"], ["#5b9df9", "#22b39b"],
+  ];
+  const avatarStyle = (name) => {
+    let h = 0;
+    for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    const [a, b] = AVATAR_GRADIENTS[h % AVATAR_GRADIENTS.length];
+    return `background:linear-gradient(135deg,${a},${b})`;
+  };
+
+  const ICON = {
+    check: '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7"/></svg>',
+    x: '<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg>',
+  };
+
+  /* ---------- App state ---------- */
+  let user = null;
+  let state = { students: [], attendance: {} };
+  let selectedDate = todayISO();
+  let filter = "all";
+  let query = "";
+  let authMode = "signin";
+
+  /* ======================================================
+     Toasts & confirm dialog
+     ====================================================== */
+  function toast(msg, type = "info", action) {
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.innerHTML = `<span class="dot"></span><span>${esc(msg)}</span>`;
+    if (action) {
+      const b = document.createElement("button");
+      b.textContent = action.label;
+      b.onclick = () => { action.run(); dismiss(); };
+      el.appendChild(b);
+    }
+    const box = $("#toasts");
+    while (box.children.length >= 2) box.firstElementChild.remove();
+    box.appendChild(el);
+    const dismiss = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
+    setTimeout(dismiss, action ? 6000 : 3200);
+  }
+
+  function confirmDialog(title, text, okLabel = "Remove") {
+    const dlg = $("#confirm-dialog");
+    $("#confirm-title").textContent = title;
+    $("#confirm-text").textContent = text;
+    $("#confirm-ok").textContent = okLabel;
+    return new Promise((resolve) => {
+      dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true });
+      dlg.showModal();
+    });
+  }
+
+  /* ======================================================
+     Auth screen
+     ====================================================== */
+  const AUTH_MESSAGES = {
+    "auth/invalid-credential": "That email and password don't match. Please try again.",
+    "auth/wrong-password": "That email and password don't match. Please try again.",
+    "auth/user-not-found": "No account found with that email.",
+    "auth/email-already-in-use": "An account with this email already exists — try signing in.",
+    "auth/weak-password": "Please choose a password with at least 6 characters.",
+    "auth/invalid-email": "Please enter a valid email address.",
+    "auth/too-many-requests": "Too many attempts. Please wait a moment and try again.",
+    "auth/network-request-failed": "Network error — check your internet connection.",
+    "auth/operation-not-allowed": "Email/password sign-in isn't enabled in Firebase yet (see FIREBASE_SETUP.md).",
+    "auth/missing-email": "Enter your email above first.",
+    "local/no-reset": "Password reset needs Firebase. In demo mode, just create a new account.",
+  };
+  const authMessage = (err) => AUTH_MESSAGES[err && err.code] || (err && err.message) || "Something went wrong.";
+
+  function setAuthMode(mode) {
+    authMode = mode;
+    $(".tabs").dataset.mode = mode;
+    $$(".tab").forEach((t) => {
+      const on = t.dataset.mode === mode;
+      t.classList.toggle("active", on);
+      t.setAttribute("aria-selected", on);
+    });
+    $$(".signup-only").forEach((el) => (el.hidden = mode !== "signup"));
+    $$(".signin-only").forEach((el) => (el.hidden = mode !== "signin"));
+    $("#auth-submit .btn-text").textContent = mode === "signup" ? "Create account" : "Sign in";
+    $("#auth-password").autocomplete = mode === "signup" ? "new-password" : "current-password";
+    setAuthError("");
+  }
+
+  function setAuthError(msg, ok = false) {
+    const el = $("#auth-error");
+    el.textContent = msg;
+    el.classList.toggle("ok", ok);
+  }
+
+  function bindAuth() {
+    $$(".tab").forEach((t) => t.addEventListener("click", () => setAuthMode(t.dataset.mode)));
+
+    $("#pw-toggle").addEventListener("click", () => {
+      const input = $("#auth-password");
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      $("#pw-toggle").textContent = show ? "Hide" : "Show";
+    });
+
+    $("#auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("#auth-name").value.trim();
+      const email = $("#auth-email").value.trim();
+      const password = $("#auth-password").value;
+
+      if (!/^\S+@\S+\.\S+$/.test(email)) return setAuthError(AUTH_MESSAGES["auth/invalid-email"]);
+      if (password.length < 6) return setAuthError(AUTH_MESSAGES["auth/weak-password"]);
+      if (authMode === "signup" && !name) return setAuthError("Please tell us your name.");
+
+      const btn = $("#auth-submit");
+      btn.classList.add("loading");
+      setAuthError("");
+      try {
+        if (authMode === "signup") {
+          const u = await Store.signUp(name, email, password);
+          if (user && u) { user.name = u.name; renderUser(); }
+        } else {
+          await Store.signIn(email, password);
+        }
+      } catch (err) {
+        setAuthError(authMessage(err));
+      } finally {
+        btn.classList.remove("loading");
+      }
+    });
+
+    $("#forgot-btn").addEventListener("click", async () => {
+      const email = $("#auth-email").value.trim();
+      if (!email) return setAuthError(AUTH_MESSAGES["auth/missing-email"]);
+      try {
+        await Store.resetPassword(email);
+        setAuthError("Password reset email sent — check your inbox.", true);
+      } catch (err) {
+        setAuthError(authMessage(err));
+      }
+    });
+
+    $("#mode-badge").innerHTML = Store.mode === "firebase"
+      ? "🔒 <b>Connected to Firebase</b> — your register is saved securely in the cloud."
+      : "✨ <b>Demo mode</b> — data is saved in this browser only. Connect Firebase to sync across devices.";
+    $("#year").textContent = new Date().getFullYear();
+  }
+
+  /* ======================================================
+     Data operations
+     ====================================================== */
+  const recordsFor = (date) => state.attendance[date] || {};
+  const statusOf = (date, id) => recordsFor(date)[id] || null;
+  const sortedStudents = () => [...state.students].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+
+  async function setStatuses(date, updates) {
+    const before = { ...recordsFor(date) };
+    const next = { ...before };
+    Object.entries(updates).forEach(([id, s]) => { if (s) next[id] = s; else delete next[id]; });
+    state.attendance[date] = next;
+    if (!Object.keys(next).length) delete state.attendance[date];
+    render();
+    try {
+      await Store.setStatuses(user.uid, date, updates, state);
+    } catch (err) {
+      console.error(err);
+      state.attendance[date] = before;
+      render();
+      toast("Couldn't save — please check your connection.", "error");
+    }
+    return before;
+  }
+
+  async function addStudents(names) {
+    const existing = new Set(state.students.map((s) => s.name.toLowerCase()));
+    const fresh = [];
+    names.forEach((n) => {
+      const name = n.replace(/\s+/g, " ").trim().slice(0, 80);
+      if (name && !existing.has(name.toLowerCase())) {
+        existing.add(name.toLowerCase());
+        fresh.push({ id: Store.newId(user.uid), name, createdAt: Date.now() });
+      }
+    });
+    if (!fresh.length) {
+      toast(names.length > 1 ? "Those students are already on the list." : "That student is already on the list.");
+      return;
+    }
+    state.students.push(...fresh);
+    render();
+    try {
+      await Store.addStudents(user.uid, fresh, state);
+      toast(fresh.length === 1 ? `${fresh[0].name} added` : `${fresh.length} students added`, "success");
+    } catch (err) {
+      console.error(err);
+      const ids = new Set(fresh.map((s) => s.id));
+      state.students = state.students.filter((s) => !ids.has(s.id));
+      render();
+      toast("Couldn't add student — please try again.", "error");
+    }
+  }
+
+  async function removeStudent(id) {
+    const student = state.students.find((s) => s.id === id);
+    if (!student) return;
+    const ok = await confirmDialog(`Remove ${student.name}?`, "Their attendance history will be deleted too. This can't be undone.");
+    if (!ok) return;
+
+    const snapshot = JSON.parse(JSON.stringify(state));
+    const dates = Object.keys(state.attendance).filter((d) => id in state.attendance[d]);
+    state.students = state.students.filter((s) => s.id !== id);
+    dates.forEach((d) => {
+      delete state.attendance[d][id];
+      if (!Object.keys(state.attendance[d]).length) delete state.attendance[d];
+    });
+
+    const row = $(`.student[data-id="${CSS.escape(id)}"]`);
+    if (row) { row.classList.add("removing"); await new Promise((r) => setTimeout(r, 220)); }
+    render();
+    try {
+      await Store.removeStudent(user.uid, id, dates, state);
+      toast(`${student.name} removed`);
+    } catch (err) {
+      console.error(err);
+      state = snapshot;
+      render();
+      toast("Couldn't remove student — please try again.", "error");
+    }
+  }
+
+  /* ---------- Extra feature 1: Mark all present (with undo) ---------- */
+  async function markAllPresent() {
+    if (!state.students.length) return toast("Add some students first.");
+    const updates = {};
+    state.students.forEach((s) => { if (statusOf(selectedDate, s.id) !== "present") updates[s.id] = "present"; });
+    if (!Object.keys(updates).length) return toast("Everyone is already marked here.");
+    const date = selectedDate;
+    const before = await setStatuses(date, updates);
+    toast(`Marked ${Object.keys(updates).length} as here`, "success", {
+      label: "Undo",
+      run: () => {
+        const revert = {};
+        Object.keys(updates).forEach((id) => { revert[id] = before[id] || null; });
+        setStatuses(date, revert);
+      },
+    });
+  }
+
+  /* ---------- Extra feature 2: Attendance insights ---------- */
+  function studentStats() {
+    const stats = {};
+    state.students.forEach((s) => (stats[s.id] = { present: 0, absent: 0 }));
+    Object.values(state.attendance).forEach((rec) => {
+      Object.entries(rec).forEach(([id, status]) => {
+        if (stats[id] && (status === "present" || status === "absent")) stats[id][status]++;
+      });
+    });
+    Object.values(stats).forEach((st) => {
+      st.total = st.present + st.absent;
+      st.rate = st.total ? Math.round((st.present / st.total) * 100) : null;
+    });
+    return stats;
+  }
+
+  /* ---------- Extra feature 3: Export full register to CSV ---------- */
+  function exportCSV() {
+    if (!state.students.length) return toast("Nothing to export yet — add some students first.");
+    const dates = Object.keys(state.attendance).sort();
+    const stats = studentStats();
+    const cell = (v) => {
+      const s = String(v ?? "");
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const rows = [["Student", ...dates, "Days Present", "Days Absent", "Attendance %"]];
+    sortedStudents().forEach((s) => {
+      const st = stats[s.id];
+      rows.push([
+        s.name,
+        ...dates.map((d) => ({ present: "P", absent: "A" }[statusOf(d, s.id)] || "")),
+        st.present, st.absent, st.rate == null ? "" : st.rate + "%",
+      ]);
+    });
+    const csv = "﻿" + rows.map((r) => r.map(cell).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: `atharv-gurukul-attendance-${todayISO()}.csv` });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(`Exported ${state.students.length} students × ${dates.length} days`, "success");
+  }
+
+  /* ======================================================
+     Rendering
+     ====================================================== */
+  function renderUser() {
+    const name = user.name || user.email.split("@")[0];
+    $("#user-name").textContent = name;
+    $("#user-email").textContent = user.email;
+    $("#user-avatar").textContent = initials(name);
+    const h = new Date().getHours();
+    const part = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+    $("#greeting").textContent = `${part}, ${name.split(" ")[0]}`;
+  }
+
+  function renderDate() {
+    const today = todayISO();
+    const isToday = selectedDate === today;
+    $("#date-label").textContent = isToday ? `Today · ${fromISO(selectedDate).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : prettyDate(selectedDate);
+    $("#date-input").value = selectedDate;
+    $("#date-input").max = today;
+    $("#next-day").disabled = selectedDate >= today;
+    $("#next-day").style.opacity = selectedDate >= today ? 0.35 : 1;
+    $("#today-btn").classList.toggle("is-today", isToday);
+    $(".hero-title").textContent = isToday ? "Today's register" : "Register for " + fromISO(selectedDate).toLocaleDateString(undefined, { weekday: "long" });
+  }
+
+  function renderStats() {
+    const rec = recordsFor(selectedDate);
+    const total = state.students.length;
+    let present = 0, absent = 0;
+    state.students.forEach((s) => { if (rec[s.id] === "present") present++; else if (rec[s.id] === "absent") absent++; });
+    const marked = present + absent;
+    const rate = marked ? Math.round((present / marked) * 100) : 0;
+    $("#stat-total").textContent = total;
+    $("#stat-present").textContent = present;
+    $("#stat-absent").textContent = absent;
+    $("#stat-rate").textContent = marked ? rate + "%" : "—";
+    $("#ring").style.setProperty("--p", rate);
+    const unmarked = total - marked;
+    $("#stat-unmarked").textContent = total === 0 ? "No students yet" : unmarked === 0 ? "All marked ✓" : `${unmarked} not marked`;
+  }
+
+  function renderList(stats) {
+    const list = $("#student-list");
+    const q = query.toLowerCase();
+    const students = sortedStudents().filter((s) => {
+      if (q && !s.name.toLowerCase().includes(q)) return false;
+      const st = statusOf(selectedDate, s.id);
+      if (filter === "present") return st === "present";
+      if (filter === "absent") return st === "absent";
+      if (filter === "unmarked") return !st;
+      return true;
+    });
+
+    list.innerHTML = students.map((s, i) => {
+      const status = statusOf(selectedDate, s.id);
+      const st = stats[s.id];
+      const low = st.rate != null && st.rate < RISK_THRESHOLD && st.total >= RISK_MIN_DAYS;
+      const meta = st.rate == null
+        ? "No attendance yet"
+        : `<span class="s-bar ${low ? "low" : ""}"><i style="width:${st.rate}%"></i></span>${st.rate}% · ${st.present}/${st.total} days`;
+      return `
+        <li class="student ${status ? "is-" + status : ""}" data-id="${esc(s.id)}" style="animation-delay:${Math.min(i, 12) * 25}ms">
+          <div class="s-avatar" style="${avatarStyle(s.name)}">${esc(initials(s.name))}</div>
+          <div class="s-main">
+            <div class="s-name" title="${esc(s.name)}">${esc(s.name)}</div>
+            <div class="s-meta">${meta}${low ? '<span class="badge-risk">Low</span>' : ""}</div>
+          </div>
+          <div class="toggle" role="group" aria-label="Attendance for ${esc(s.name)}">
+            <button class="t-present ${status === "present" ? "on" : ""}" data-action="present" aria-pressed="${status === "present"}">${ICON.check}<span>Here</span></button>
+            <button class="t-absent ${status === "absent" ? "on" : ""}" data-action="absent" aria-pressed="${status === "absent"}">${ICON.x}<span>Absent</span></button>
+          </div>
+          <button class="del-btn" data-action="delete" aria-label="Remove ${esc(s.name)}" title="Remove student">${ICON.trash}</button>
+        </li>`;
+    }).join("");
+
+    const empty = $("#empty-state");
+    empty.hidden = students.length > 0;
+    if (!state.students.length) {
+      $("#empty-title").textContent = "No students yet";
+      $("#empty-text").textContent = "Add your first student above to start taking attendance.";
+    } else {
+      $("#empty-title").textContent = "No matches";
+      $("#empty-text").textContent = "No students match this search or filter.";
+    }
+  }
+
+  function renderInsights(stats) {
+    // Overall rate + days recorded
+    let p = 0, t = 0;
+    Object.values(stats).forEach((st) => { p += st.present; t += st.total; });
+    $("#overall-rate").textContent = t ? Math.round((p / t) * 100) + "%" : "—";
+    $("#days-recorded").textContent = Object.keys(state.attendance).filter((d) => Object.keys(state.attendance[d]).length).length;
+
+    // Last 7 days (ending on the selected date)
+    const ids = new Set(state.students.map((s) => s.id));
+    let bars = "";
+    for (let i = 6; i >= 0; i--) {
+      const d = shiftISO(selectedDate, -i);
+      const rec = recordsFor(d);
+      let pr = 0, mk = 0;
+      Object.entries(rec).forEach(([id, s]) => { if (ids.has(id)) { mk++; if (s === "present") pr++; } });
+      const rate = mk ? Math.round((pr / mk) * 100) : 0;
+      const label = fromISO(d).toLocaleDateString(undefined, { weekday: "narrow" });
+      const tip = `${prettyDate(d)}: ${mk ? `${rate}% (${pr}/${mk})` : "no record"}`;
+      bars += `
+        <button class="wb ${mk ? "" : "none"} ${d === selectedDate ? "active" : ""}" data-date="${d}" title="${esc(tip)}" ${d > todayISO() ? "disabled" : ""}>
+          <span class="wb-track"><span class="wb-fill" style="height:${mk ? Math.max(rate, 4) : 0}%"></span></span>
+          <span class="wb-label">${esc(label)}</span>
+        </button>`;
+    }
+    $("#week-bars").innerHTML = bars;
+
+    // Students who need attention
+    const risky = state.students
+      .map((s) => ({ s, st: stats[s.id] }))
+      .filter(({ st }) => st.rate != null && st.total >= RISK_MIN_DAYS && st.rate < RISK_THRESHOLD)
+      .sort((a, b) => a.st.rate - b.st.rate);
+
+    const enoughData = state.students.some((s) => stats[s.id].total >= RISK_MIN_DAYS);
+    $("#risk-list").innerHTML = risky.length
+      ? risky.map(({ s, st }) => `
+          <li>
+            <div class="s-avatar" style="${avatarStyle(s.name)}">${esc(initials(s.name))}</div>
+            <span class="r-name" title="${esc(s.name)}">${esc(s.name)}</span>
+            <span class="r-days">${st.absent} absent</span>
+            <span class="r-rate">${st.rate}%</span>
+          </li>`).join("")
+      : `<li class="ok">${enoughData ? "Everyone is above 75% — great job!" : `Shows up after ${RISK_MIN_DAYS} days of attendance`}</li>`;
+  }
+
+  function render() {
+    if (!user) return;
+    const stats = studentStats();
+    renderDate();
+    renderStats();
+    renderList(stats);
+    renderInsights(stats);
+  }
+
+  /* ======================================================
+     App event bindings
+     ====================================================== */
+  function bindApp() {
+    $("#add-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = $("#add-input");
+      const names = input.value.split(/[,\n;]/).map((n) => n.trim()).filter(Boolean);
+      if (!names.length) return input.focus();
+      input.value = "";
+      addStudents(names);
+      input.focus();
+    });
+
+    // Paste a multi-line list straight into the input
+    $("#add-input").addEventListener("paste", (e) => {
+      const text = (e.clipboardData || window.clipboardData).getData("text");
+      if (text && /\n/.test(text.trim())) {
+        e.preventDefault();
+        addStudents(text.split(/[,\n;\r]/).map((n) => n.trim()).filter(Boolean));
+      }
+    });
+
+    $("#student-list").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const id = btn.closest(".student").dataset.id;
+      const action = btn.dataset.action;
+      if (action === "delete") return removeStudent(id);
+      // Tapping the active choice again clears it (handy for mistakes)
+      const current = statusOf(selectedDate, id);
+      setStatuses(selectedDate, { [id]: current === action ? null : action });
+    });
+
+    $("#mark-all-btn").addEventListener("click", markAllPresent);
+    $("#export-btn").addEventListener("click", exportCSV);
+
+    $("#search-input").addEventListener("input", (e) => { query = e.target.value.trim(); render(); });
+    $$(".filter-btn").forEach((b) => b.addEventListener("click", () => {
+      filter = b.dataset.filter;
+      $$(".filter-btn").forEach((x) => x.classList.toggle("active", x === b));
+      render();
+    }));
+
+    const goTo = (d) => { if (d && d <= todayISO()) { selectedDate = d; render(); } };
+    $("#prev-day").addEventListener("click", () => goTo(shiftISO(selectedDate, -1)));
+    $("#next-day").addEventListener("click", () => goTo(shiftISO(selectedDate, 1)));
+    $("#today-btn").addEventListener("click", () => goTo(todayISO()));
+    $("#date-input").addEventListener("change", (e) => goTo(e.target.value));
+    $("#week-bars").addEventListener("click", (e) => {
+      const b = e.target.closest(".wb");
+      if (b && !b.disabled) goTo(b.dataset.date);
+    });
+
+    $("#signout-btn").addEventListener("click", async () => {
+      await Store.signOut();
+      toast("Signed out");
+    });
+  }
+
+  /* ======================================================
+     Screens & boot
+     ====================================================== */
+  function hideLoader() { $("#loader").classList.add("hide"); }
+
+  async function onAuthChanged(u) {
+    user = u;
+    if (!u) {
+      state = { students: [], attendance: {} };
+      $("#app-screen").hidden = true;
+      $("#auth-screen").hidden = false;
+      $("#auth-password").value = "";
+      hideLoader();
+      return;
+    }
+    $("#loader").classList.remove("hide");
+    try {
+      state = await Store.load(u.uid);
+    } catch (err) {
+      console.error(err);
+      toast("Couldn't load your register. Check your Firebase setup and connection.", "error");
+      state = { students: [], attendance: {} };
+    }
+    if (user !== u) return; // signed out while loading
+    selectedDate = todayISO();
+    $("#auth-screen").hidden = true;
+    $("#app-screen").hidden = false;
+    renderUser();
+    render();
+    hideLoader();
+  }
+
+  async function boot() {
+    bindAuth();
+    bindApp();
+    if (window.matchMedia("(max-width: 640px)").matches) $("#add-input").placeholder = "Add student name(s)…";
+    setAuthMode("signin");
+    try {
+      await Store.init();
+      Store.onAuthChange(onAuthChanged);
+    } catch (err) {
+      console.error(err);
+      $("#auth-screen").hidden = false;
+      hideLoader();
+      setAuthError("Couldn't connect to Firebase. Check js/firebase-config.js and your internet connection.");
+    }
+  }
+
+  boot();
+})();
