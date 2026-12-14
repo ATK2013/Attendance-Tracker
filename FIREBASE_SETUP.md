@@ -76,18 +76,21 @@ If you host it anywhere else, add that domain under **Authentication → Setting
 ## How the data is organised
 
 ```
-users/{teacherUid}                          ← one private space per teacher
-  ├─ name, email, createdAt
-  ├─ students/{studentId}
-  │     name: "Aarav Patel"
-  │     createdAt: <timestamp>
-  └─ attendance/{YYYY-MM-DD}                ← one document per day
-        {studentId}: "present" | "absent"
+users/{teacherUid}                              ← one private space per teacher
+  ├─ name, email
+  └─ classes/{classId}                          ← one per class
+        ├─ name: "Grade 5 — Section A", createdAt
+        ├─ students/{studentId}
+        │     name: "Aarav Patel", createdAt
+        └─ attendance/{YYYY-MM-DD}              ← one document per day
+              {studentId}: "present" | "absent"
 ```
 
-- **Adding a student** creates a document in `students`.
+- **Creating a class** adds a document under `classes`.
+- **Adding a student** creates a document in that class's `students`.
 - **Marking Here/Absent** writes one field on that day's `attendance` document.
 - **Removing a student** deletes their document and their marks on every day.
+- Data saved by an earlier version (directly under `users/{uid}/students`) is moved into a "My Class" class automatically the first time you sign in.
 
 ## Troubleshooting
 | Message | Fix |

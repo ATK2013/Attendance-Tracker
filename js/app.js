@@ -40,11 +40,28 @@
 
   /* ---------- App state ---------- */
   let user = null;
-  let state = { students: [], attendance: {} };
+  let classes = [];              // [{ id, name, createdAt }]
+  let currentClassId = null;
+  let state = { students: [], attendance: {} };  // the current class's data
   let selectedDate = todayISO();
   let filter = "all";
   let query = "";
   let authMode = "signin";
+
+  const lastClassKey = (uid) => "agat.lastClass." + uid;
+  const currentClass = () => classes.find((c) => c.id === currentClassId) || null;
+
+  // Turn a Firestore/Store error into a message that points at the real fix.
+  function storeErrorMessage(err, fallback) {
+    const code = (err && err.code) || "";
+    if (code === "permission-denied")
+      return "Saving was blocked by your database rules. In Firebase, open Firestore Database → Rules, paste the rules from firestore.rules and click Publish.";
+    if (code === "unavailable" || code === "failed-precondition")
+      return "Couldn't reach the database. Make sure you created a Firestore database (in production mode) and that you're online.";
+    if (code === "not-found")
+      return "Database not found. In Firebase, open Firestore Database and click Create database.";
+    return fallback;
+  }
 
   /* ======================================================
      Toasts & confirm dialog
@@ -74,6 +91,23 @@
     return new Promise((resolve) => {
       dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true });
       dlg.showModal();
+    });
+  }
+
+  // Returns the typed string on confirm, or null on cancel.
+  function promptDialog(title, label, value = "", placeholder = "", okLabel = "Save") {
+    const dlg = $("#prompt-dialog");
+    const input = $("#prompt-input");
+    $("#prompt-title").textContent = title;
+    $("#prompt-label").textContent = label;
+    $("#prompt-ok").textContent = okLabel;
+    input.value = value;
+    input.placeholder = placeholder;
+    input.maxLength = 60;
+    return new Promise((resolve) => {
+      dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok" ? input.value : null), { once: true });
+      dlg.showModal();
+      requestAnimationFrame(() => { input.focus(); input.select(); });
     });
   }
 
@@ -201,17 +235,18 @@
     if (!Object.keys(next).length) delete state.attendance[date];
     render();
     try {
-      await Store.setStatuses(user.uid, date, updates, state);
+      await Store.setStatuses(user.uid, currentClassId, date, updates, state);
     } catch (err) {
       console.error(err);
       state.attendance[date] = before;
       render();
-      toast("Couldn't save — please check your connection.", "error");
+      toast(storeErrorMessage(err, "Couldn't save — please check your connection."), "error");
     }
     return before;
   }
 
   async function addStudents(names) {
+    if (!currentClassId) return toast("Create a class first, then add students.");
     const existing = new Set(state.students.map((s) => s.name.toLowerCase()));
     const fresh = [];
     names.forEach((n) => {
@@ -228,14 +263,14 @@
     state.students.push(...fresh);
     render();
     try {
-      await Store.addStudents(user.uid, fresh, state);
+      await Store.addStudents(user.uid, currentClassId, fresh, state);
       toast(fresh.length === 1 ? `${fresh[0].name} added` : `${fresh.length} students added`, "success");
     } catch (err) {
       console.error(err);
       const ids = new Set(fresh.map((s) => s.id));
       state.students = state.students.filter((s) => !ids.has(s.id));
       render();
-      toast("Couldn't add student — please try again.", "error");
+      toast(storeErrorMessage(err, "Couldn't add student — please try again."), "error");
     }
   }
 
@@ -257,14 +292,105 @@
     if (row) { row.classList.add("removing"); await new Promise((r) => setTimeout(r, 220)); }
     render();
     try {
-      await Store.removeStudent(user.uid, id, dates, state);
+      await Store.removeStudent(user.uid, currentClassId, id, dates, state);
       toast(`${student.name} removed`);
     } catch (err) {
       console.error(err);
       state = snapshot;
       render();
-      toast("Couldn't remove student — please try again.", "error");
+      toast(storeErrorMessage(err, "Couldn't remove student — please try again."), "error");
     }
+  }
+
+  /* ======================================================
+     Classes
+     ====================================================== */
+  async function loadClass(classId) {
+    currentClassId = classId;
+    if (user) localStorage.setItem(lastClassKey(user.uid), classId);
+    try {
+      state = await Store.loadClass(user.uid, classId);
+    } catch (err) {
+      console.error(err);
+      state = { students: [], attendance: {} };
+      toast(storeErrorMessage(err, "Couldn't load this class."), "error");
+    }
+    selectedDate = todayISO();
+    query = "";
+    const search = $("#search-input");
+    if (search) search.value = "";
+    renderClasses();
+    render();
+  }
+
+  async function createClass() {
+    const name = await promptDialog("New class", "Class name", "", "e.g. Grade 5 — Section A", "Create");
+    if (name == null) return;
+    const clean = name.replace(/\s+/g, " ").trim().slice(0, 60);
+    if (!clean) return;
+    const cls = { id: Store.newId(user.uid), name: clean, createdAt: Date.now() };
+    classes.push(cls);
+    renderClasses();
+    try {
+      await Store.addClass(user.uid, cls);
+      await loadClass(cls.id);
+      toast(`Class "${clean}" created`, "success");
+    } catch (err) {
+      console.error(err);
+      classes = classes.filter((c) => c.id !== cls.id);
+      renderClasses();
+      toast(storeErrorMessage(err, "Couldn't create the class — please try again."), "error");
+    }
+  }
+
+  async function renameCurrentClass() {
+    const cls = currentClass();
+    if (!cls) return;
+    const name = await promptDialog("Rename class", "Class name", cls.name, "", "Save");
+    if (name == null) return;
+    const clean = name.replace(/\s+/g, " ").trim().slice(0, 60);
+    if (!clean || clean === cls.name) return;
+    const prev = cls.name;
+    cls.name = clean;
+    renderClasses();
+    try {
+      await Store.renameClass(user.uid, cls.id, clean);
+      toast("Class renamed", "success");
+    } catch (err) {
+      console.error(err);
+      cls.name = prev;
+      renderClasses();
+      toast(storeErrorMessage(err, "Couldn't rename the class."), "error");
+    }
+  }
+
+  async function deleteCurrentClass() {
+    const cls = currentClass();
+    if (!cls) return;
+    if (classes.length <= 1) return toast("You need at least one class. Create another first.");
+    const ok = await confirmDialog(`Delete "${cls.name}"?`, "Every student and all attendance in this class will be permanently deleted.", "Delete class");
+    if (!ok) return;
+    try {
+      await Store.deleteClass(user.uid, cls.id);
+      classes = classes.filter((c) => c.id !== cls.id);
+      await loadClass(classes[0].id);
+      toast(`Class "${cls.name}" deleted`);
+    } catch (err) {
+      console.error(err);
+      toast(storeErrorMessage(err, "Couldn't delete the class — please try again."), "error");
+    }
+  }
+
+  function renderClasses() {
+    const sel = $("#class-select");
+    if (!sel) return;
+    const ordered = [...classes].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    sel.innerHTML = ordered.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+    sel.value = currentClassId || "";
+    const cls = currentClass();
+    $("#class-count").textContent = classes.length === 1 ? "1 class" : `${classes.length} classes`;
+    $("#rename-class-btn").disabled = !cls;
+    $("#delete-class-btn").disabled = classes.length <= 1;
   }
 
   /* ---------- Extra feature 1: Mark all present (with undo) ---------- */
@@ -321,7 +447,9 @@
     });
     const csv = "﻿" + rows.map((r) => r.map(cell).join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    const a = Object.assign(document.createElement("a"), { href: url, download: `atharv-gurukul-attendance-${todayISO()}.csv` });
+    const cls = currentClass();
+    const slug = (cls ? cls.name : "attendance").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "attendance";
+    const a = Object.assign(document.createElement("a"), { href: url, download: `atharv-gurukul-${slug}-${todayISO()}.csv` });
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -522,6 +650,13 @@
       if (b && !b.disabled) goTo(b.dataset.date);
     });
 
+    $("#class-select").addEventListener("change", (e) => {
+      if (e.target.value && e.target.value !== currentClassId) loadClass(e.target.value);
+    });
+    $("#new-class-btn").addEventListener("click", createClass);
+    $("#rename-class-btn").addEventListener("click", renameCurrentClass);
+    $("#delete-class-btn").addEventListener("click", deleteCurrentClass);
+
     $("#signout-btn").addEventListener("click", async () => {
       await Store.signOut();
       toast("Signed out");
@@ -536,6 +671,7 @@
   async function onAuthChanged(u) {
     user = u;
     if (!u) {
+      classes = []; currentClassId = null;
       state = { students: [], attendance: {} };
       $("#app-screen").hidden = true;
       $("#auth-screen").hidden = false;
@@ -545,10 +681,22 @@
     }
     $("#loader").classList.remove("hide");
     try {
-      state = await Store.load(u.uid);
+      classes = await Store.loadClasses(u.uid);
+      if (user !== u) return; // signed out while loading
+      // Every teacher always has at least one class.
+      if (!classes.length) {
+        const cls = { id: Store.newId(u.uid), name: "My Class", createdAt: Date.now() };
+        await Store.addClass(u.uid, cls);
+        classes = [cls];
+      }
+      const remembered = localStorage.getItem(lastClassKey(u.uid));
+      const pick = classes.find((c) => c.id === remembered) || classes[0];
+      currentClassId = pick.id;
+      state = await Store.loadClass(u.uid, pick.id);
     } catch (err) {
       console.error(err);
-      toast("Couldn't load your register. Check your Firebase setup and connection.", "error");
+      toast(storeErrorMessage(err, "Couldn't load your register. Check your Firebase setup and connection."), "error");
+      classes = classes || []; currentClassId = null;
       state = { students: [], attendance: {} };
     }
     if (user !== u) return; // signed out while loading
@@ -556,6 +704,7 @@
     $("#auth-screen").hidden = true;
     $("#app-screen").hidden = false;
     renderUser();
+    renderClasses();
     render();
     hideLoader();
   }
