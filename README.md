@@ -3,6 +3,7 @@
 A beautiful, easy attendance tracker for Atharv Gurukul teachers.
 
 ## Features
+- **Multiple classes**: create a class for each group of students; each class has its own roster, attendance and insights. Switch, rename or delete classes from the top bar.
 - **Login screen**: teachers sign in or create an account (Firebase Authentication, or a local demo login).
 - **Student roster**: add names one at a time, or paste a whole list separated by commas or new lines.
 - **One-tap attendance**: mark each student **Here** or **Absent**. Tap the same choice again to clear it.

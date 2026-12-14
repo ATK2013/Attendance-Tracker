@@ -5,10 +5,14 @@
  *   • LocalBackend    — demo mode, saves to this browser's localStorage
  *   • FirebaseBackend — Firebase Authentication + Cloud Firestore
  *
- * Firestore layout (one private space per teacher):
- *   users/{uid}                          { name, email, createdAt }
- *   users/{uid}/students/{studentId}     { name, createdAt }
- *   users/{uid}/attendance/{YYYY-MM-DD}  { [studentId]: "present" | "absent" }
+ * Firestore layout (one private space per teacher, split into classes):
+ *   users/{uid}                                            { name, email }
+ *   users/{uid}/classes/{classId}                          { name, createdAt }
+ *   users/{uid}/classes/{classId}/students/{studentId}     { name, createdAt }
+ *   users/{uid}/classes/{classId}/attendance/{YYYY-MM-DD}  { [studentId]: "present" | "absent" }
+ *
+ * Older data saved at users/{uid}/students and users/{uid}/attendance is
+ * migrated into a first class automatically the next time it loads.
  */
 (function () {
   "use strict";
@@ -18,7 +22,7 @@
   const useFirebase = !!(cfg && cfg.apiKey && cfg.projectId);
 
   const authError = (code) => Object.assign(new Error(code), { code });
-  const emptyState = () => ({ students: [], attendance: {} });
+  const emptyClass = () => ({ students: [], attendance: {} });
 
   /* ======================================================
      Local (demo) backend
@@ -36,6 +40,19 @@
     const write = (k, v) => localStorage.setItem(k, JSON.stringify(v));
     const publicUser = (u) => ({ uid: u.uid, email: u.email, name: u.name || "" });
     const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+    // Whole account: { classes: [{id,name,createdAt}], data: { [classId]: {students, attendance} } }
+    const account = (uid) => {
+      const a = read(dataKey(uid), null);
+      if (a && Array.isArray(a.classes)) return a;
+      // migrate a pre-classes snapshot ({students, attendance}) if present
+      if (a && Array.isArray(a.students)) {
+        const id = newId();
+        return { classes: [{ id, name: "My Class", createdAt: Date.now() }], data: { [id]: { students: a.students, attendance: a.attendance || {} } } };
+      }
+      return { classes: [], data: {} };
+    };
+    const save = (uid, a) => write(dataKey(uid), a);
 
     async function hash(text) {
       if (window.crypto && crypto.subtle) {
@@ -77,30 +94,49 @@
         listener(publicUser(u));
       },
 
-      async signOut() {
-        localStorage.removeItem(SESSION);
-        listener(null);
-      },
-
-      async resetPassword() {
-        throw authError("local/no-reset");
-      },
-
-      async signInWithGoogle() {
-        throw authError("local/no-google");
-      },
+      async signOut() { localStorage.removeItem(SESSION); listener(null); },
+      async resetPassword() { throw authError("local/no-reset"); },
+      async signInWithGoogle() { throw authError("local/no-google"); },
 
       newId,
 
-      async load(uid) {
-        const s = read(dataKey(uid), null);
-        return s && Array.isArray(s.students) ? s : emptyState();
+      async loadClasses(uid) {
+        const a = account(uid);
+        save(uid, a); // persist any migration
+        return a.classes.slice();
       },
 
-      // In demo mode each change just snapshots the whole state.
-      async addStudents(uid, students, state) { write(dataKey(uid), state); },
-      async removeStudent(uid, id, dates, state) { write(dataKey(uid), state); },
-      async setStatuses(uid, date, updates, state) { write(dataKey(uid), state); },
+      async addClass(uid, cls) {
+        const a = account(uid);
+        a.classes.push({ id: cls.id, name: cls.name, createdAt: Date.now() });
+        a.data[cls.id] = emptyClass();
+        save(uid, a);
+      },
+
+      async renameClass(uid, classId, name) {
+        const a = account(uid);
+        const c = a.classes.find((x) => x.id === classId);
+        if (c) c.name = name;
+        save(uid, a);
+      },
+
+      async deleteClass(uid, classId) {
+        const a = account(uid);
+        a.classes = a.classes.filter((x) => x.id !== classId);
+        delete a.data[classId];
+        save(uid, a);
+      },
+
+      async loadClass(uid, classId) {
+        const a = account(uid);
+        const c = a.data[classId];
+        return c && Array.isArray(c.students) ? c : emptyClass();
+      },
+
+      // In demo mode each change just snapshots the class's state.
+      async addStudents(uid, classId, students, cls) { const a = account(uid); a.data[classId] = cls; save(uid, a); },
+      async removeStudent(uid, classId, id, dates, cls) { const a = account(uid); a.data[classId] = cls; save(uid, a); },
+      async setStatuses(uid, classId, date, updates, cls) { const a = account(uid); a.data[classId] = cls; save(uid, a); },
     };
   }
 
@@ -109,6 +145,9 @@
      ====================================================== */
   function FirebaseBackend() {
     let A, F, auth, db;
+    const classCol = (uid) => F.collection(db, "users", uid, "classes");
+    const studentCol = (uid, classId) => F.collection(db, "users", uid, "classes", classId, "students");
+    const attendanceCol = (uid, classId) => F.collection(db, "users", uid, "classes", classId, "attendance");
 
     return {
       mode: "firebase",
@@ -141,12 +180,8 @@
         return { uid: cred.user.uid, email, name };
       },
 
-      async signIn(email, password) {
-        await A.signInWithEmailAndPassword(auth, email, password);
-      },
-
+      async signIn(email, password) { await A.signInWithEmailAndPassword(auth, email, password); },
       async signOut() { await A.signOut(auth); },
-
       async resetPassword(email) { await A.sendPasswordResetEmail(auth, email); },
 
       async signInWithGoogle() {
@@ -154,59 +189,104 @@
         provider.setCustomParameters({ prompt: "select_account" });
         const cred = await A.signInWithPopup(auth, provider);
         const u = cred.user;
-        // Keep a profile document for the teacher (merge so nothing is overwritten).
         F.setDoc(F.doc(db, "users", u.uid), {
           name: u.displayName || "", email: u.email || "", lastLoginAt: F.serverTimestamp(),
         }, { merge: true }).catch((e) => console.warn("Profile save failed", e));
       },
 
-      newId(uid) {
-        return F.doc(F.collection(db, "users", uid, "students")).id;
+      newId(uid) { return F.doc(classCol(uid)).id; },
+
+      async loadClasses(uid) {
+        const snap = await F.getDocs(classCol(uid));
+        const classes = [];
+        snap.forEach((d) => {
+          const data = d.data();
+          classes.push({ id: d.id, name: data.name || "Untitled class", createdAt: data.createdAt && data.createdAt.toMillis ? data.createdAt.toMillis() : 0 });
+        });
+        // One-time migration of pre-classes data into a first class.
+        if (!classes.length) {
+          const legacy = await F.getDocs(F.collection(db, "users", uid, "students"));
+          if (!legacy.empty) {
+            const id = this.newId(uid);
+            const batch = F.writeBatch(db);
+            batch.set(F.doc(classCol(uid), id), { name: "My Class", createdAt: F.serverTimestamp() });
+            legacy.forEach((s) => batch.set(F.doc(studentCol(uid, id), s.id), s.data()));
+            const legacyAtt = await F.getDocs(F.collection(db, "users", uid, "attendance"));
+            legacyAtt.forEach((d) => batch.set(F.doc(attendanceCol(uid, id), d.id), d.data()));
+            await batch.commit();
+            classes.push({ id, name: "My Class", createdAt: Date.now() });
+          }
+        }
+        return classes;
       },
 
-      async load(uid) {
-        const [studentsSnap, attendanceSnap] = await Promise.all([
-          F.getDocs(F.collection(db, "users", uid, "students")),
-          F.getDocs(F.collection(db, "users", uid, "attendance")),
+      async addClass(uid, cls) {
+        await F.setDoc(F.doc(classCol(uid), cls.id), { name: cls.name, createdAt: F.serverTimestamp() });
+      },
+
+      async renameClass(uid, classId, name) {
+        await F.updateDoc(F.doc(classCol(uid), classId), { name });
+      },
+
+      async deleteClass(uid, classId) {
+        // Delete every student and attendance doc, then the class itself (batched in chunks).
+        const [students, attendance] = await Promise.all([
+          F.getDocs(studentCol(uid, classId)),
+          F.getDocs(attendanceCol(uid, classId)),
         ]);
-        const state = emptyState();
+        const refs = [];
+        students.forEach((d) => refs.push(d.ref));
+        attendance.forEach((d) => refs.push(d.ref));
+        for (let i = 0; i < refs.length; i += 400) {
+          const batch = F.writeBatch(db);
+          refs.slice(i, i + 400).forEach((r) => batch.delete(r));
+          await batch.commit();
+        }
+        await F.deleteDoc(F.doc(classCol(uid), classId));
+      },
+
+      async loadClass(uid, classId) {
+        const [studentsSnap, attendanceSnap] = await Promise.all([
+          F.getDocs(studentCol(uid, classId)),
+          F.getDocs(attendanceCol(uid, classId)),
+        ]);
+        const cls = emptyClass();
         studentsSnap.forEach((d) => {
           const data = d.data();
-          state.students.push({
+          cls.students.push({
             id: d.id,
             name: data.name || "Unnamed",
             createdAt: data.createdAt && data.createdAt.toMillis ? data.createdAt.toMillis() : Date.now(),
           });
         });
-        attendanceSnap.forEach((d) => { state.attendance[d.id] = { ...d.data() }; });
-        return state;
+        attendanceSnap.forEach((d) => { cls.attendance[d.id] = { ...d.data() }; });
+        return cls;
       },
 
-      async addStudents(uid, students) {
+      async addStudents(uid, classId, students) {
         const batch = F.writeBatch(db);
         students.forEach((s) =>
-          batch.set(F.doc(db, "users", uid, "students", s.id), {
-            name: s.name, createdAt: F.serverTimestamp(),
-          })
+          batch.set(F.doc(studentCol(uid, classId), s.id), { name: s.name, createdAt: F.serverTimestamp() })
         );
         await batch.commit();
       },
 
-      async removeStudent(uid, id, dates) {
+      async removeStudent(uid, classId, id, dates) {
         const batch = F.writeBatch(db);
-        batch.delete(F.doc(db, "users", uid, "students", id));
+        batch.delete(F.doc(studentCol(uid, classId), id));
+        // set+merge (not update) so a missing attendance doc doesn't throw.
         dates.forEach((date) =>
-          batch.update(F.doc(db, "users", uid, "attendance", date), { [id]: F.deleteField() })
+          batch.set(F.doc(attendanceCol(uid, classId), date), { [id]: F.deleteField() }, { merge: true })
         );
         await batch.commit();
       },
 
-      async setStatuses(uid, date, updates) {
+      async setStatuses(uid, classId, date, updates) {
         const payload = {};
         Object.entries(updates).forEach(([id, status]) => {
           payload[id] = status ? status : F.deleteField();
         });
-        await F.setDoc(F.doc(db, "users", uid, "attendance", date), payload, { merge: true });
+        await F.setDoc(F.doc(attendanceCol(uid, classId), date), payload, { merge: true });
       },
     };
   }
