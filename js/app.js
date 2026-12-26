@@ -473,9 +473,12 @@
   }
 
   /* ---------- Extra feature 4: Student profile + attendance history ---------- */
+  let profileStudentId = null;
+
   function openProfile(id) {
     const student = state.students.find((s) => s.id === id);
     if (!student) return;
+    profileStudentId = id;
 
     // All this student's records, newest first.
     const history = Object.keys(state.attendance)
@@ -610,6 +613,137 @@
     const slug = (currentClass() ? currentClass().name : "report").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "report";
     downloadCSV(`atharv-gurukul-${slug}-${ym}.csv`, rows);
     toast("Monthly report exported", "success");
+  }
+
+  /* ---------- Extra feature 6: Download / share a single student's report ---------- */
+  const slugify = (s) => (s || "report").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "report";
+
+  // Gather one student's full history and stats.
+  function studentReport(id) {
+    const student = state.students.find((s) => s.id === id);
+    if (!student) return null;
+    const history = Object.keys(state.attendance)
+      .filter((d) => state.attendance[d][id] === "present" || state.attendance[d][id] === "absent")
+      .sort((a, b) => b.localeCompare(a))
+      .map((d) => ({ date: d, status: state.attendance[d][id] }));
+    const present = history.filter((h) => h.status === "present").length;
+    const absent = history.length - present;
+    const rate = history.length ? Math.round((present / history.length) * 100) : null;
+    const byMonth = {};
+    history.forEach((h) => { const k = monthKey(h.date); (byMonth[k] = byMonth[k] || { present: 0, absent: 0 })[h.status]++; });
+    const months = Object.keys(byMonth).sort((a, b) => b.localeCompare(a));
+    return { student, history, present, absent, rate, byMonth, months, className: currentClass() ? currentClass().name : "" };
+  }
+
+  // A short plain-text summary (used for the share sheet / email body).
+  function studentReportText(r) {
+    const lines = [
+      `Attendance report — ${r.student.name}`,
+      r.className ? `Class: ${r.className}` : "",
+      `Attendance: ${r.rate == null ? "—" : r.rate + "%"}  (Present ${r.present}, Absent ${r.absent}, ${r.history.length} days)`,
+      "",
+      ...r.months.map((k) => { const m = r.byMonth[k], t = m.present + m.absent; return `${monthLabel(k)}: ${t ? Math.round((m.present / t) * 100) : 0}% (${m.present}/${t})`; }),
+      "",
+      `From Atharv Gurukul Attendance`,
+    ];
+    return lines.filter((l) => l !== "").join("\n");
+  }
+
+  // A self-contained, printable HTML report (opens in any browser; print → PDF).
+  function studentReportHTML(r) {
+    const e = esc;
+    const genDate = new Date().toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+    const monthRows = r.months.map((k) => {
+      const m = r.byMonth[k], t = m.present + m.absent, rate = t ? Math.round((m.present / t) * 100) : 0;
+      return `<tr><td>${e(monthLabel(k))}</td><td class="c">${m.present}</td><td class="c">${m.absent}</td><td class="c"><b>${rate}%</b></td></tr>`;
+    }).join("");
+    const histRows = r.history.map((h) =>
+      `<tr class="${h.status}"><td>${e(prettyDate(h.date))}</td><td class="c tag">${h.status === "present" ? "Here" : "Absent"}</td></tr>`
+    ).join("");
+    const rateColor = r.rate == null ? "#66796f" : r.rate < RISK_THRESHOLD ? "#e0506a" : "#17a565";
+    return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Attendance report — ${e(r.student.name)}</title>
+<style>
+  :root{color-scheme:light}
+  *{box-sizing:border-box}
+  body{font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;margin:0;background:#f1faf4;color:#12261b;padding:32px}
+  .sheet{max-width:760px;margin:0 auto;background:#fff;border-radius:20px;overflow:hidden;box-shadow:0 20px 60px -30px rgba(60,70,160,.35)}
+  .top{background:linear-gradient(120deg,#4f8ff7,#7a80f2 48%,#a46be6);color:#fff;padding:28px 32px}
+  .top h1{margin:0;font-size:1.5rem;letter-spacing:-.02em}
+  .top p{margin:4px 0 0;opacity:.9;font-size:.9rem}
+  .body{padding:28px 32px}
+  .tiles{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}
+  .tile{flex:1;min-width:120px;background:#f1faf4;border-radius:14px;padding:14px 16px;text-align:center}
+  .tile b{display:block;font-size:1.8rem;letter-spacing:-.03em}
+  .tile span{font-size:.78rem;color:#66796f;font-weight:600}
+  h2{font-size:.78rem;text-transform:uppercase;letter-spacing:.08em;color:#66796f;margin:24px 0 10px}
+  table{width:100%;border-collapse:collapse;font-size:.9rem}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #e6efe9}
+  th{font-size:.74rem;text-transform:uppercase;letter-spacing:.05em;color:#66796f}
+  td.c{text-align:center}
+  tr.present td.tag{color:#17a565;font-weight:700}
+  tr.absent td.tag{color:#e0506a;font-weight:700}
+  .foot{padding:18px 32px;color:#66796f;font-size:.8rem;border-top:1px solid #e6efe9;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  @media print{body{padding:0;background:#fff}.sheet{box-shadow:none;max-width:none}.noprint{display:none}}
+</style></head>
+<body>
+  <div class="sheet">
+    <div class="top">
+      <h1>${e(r.student.name)}</h1>
+      <p>Attendance report${r.className ? " · " + e(r.className) : ""} · Atharv Gurukul</p>
+    </div>
+    <div class="body">
+      <div class="tiles">
+        <div class="tile"><b style="color:${rateColor}">${r.rate == null ? "—" : r.rate + "%"}</b><span>Attendance</span></div>
+        <div class="tile"><b style="color:#17a565">${r.present}</b><span>Present</span></div>
+        <div class="tile"><b style="color:#e0506a">${r.absent}</b><span>Absent</span></div>
+        <div class="tile"><b>${r.history.length}</b><span>Days marked</span></div>
+      </div>
+      ${r.months.length ? `<h2>By month</h2><table><thead><tr><th>Month</th><th class="c">Present</th><th class="c">Absent</th><th class="c">Rate</th></tr></thead><tbody>${monthRows}</tbody></table>` : ""}
+      ${r.history.length ? `<h2>Every day recorded</h2><table><thead><tr><th>Date</th><th class="c">Status</th></tr></thead><tbody>${histRows}</tbody></table>` : `<p style="color:#66796f">No attendance recorded yet.</p>`}
+    </div>
+    <div class="foot">
+      <span>Generated ${e(genDate)}</span>
+      <span class="noprint">Tip: press Ctrl/Cmd + P to save as PDF</span>
+    </div>
+  </div>
+</body></html>`;
+  }
+
+  function downloadStudentReport() {
+    const r = studentReport(profileStudentId);
+    if (!r) return;
+    const blob = new Blob([studentReportHTML(r)], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement("a"), { href: url, download: `attendance-${slugify(r.student.name)}.html` });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Report downloaded — open it to print or save as PDF", "success");
+  }
+
+  async function shareStudentReport() {
+    const r = studentReport(profileStudentId);
+    if (!r) return;
+    const title = `Attendance report — ${r.student.name}`;
+    const text = studentReportText(r);
+    const file = new File([studentReportHTML(r)], `attendance-${slugify(r.student.name)}.html`, { type: "text/html" });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title, text });
+      } else if (navigator.share) {
+        await navigator.share({ title, text });
+      } else {
+        // Desktop fallback: open an email with the summary; the file can be attached from Downloads.
+        downloadStudentReport();
+        window.location.href = `mailto:?subject=${encodeURIComponent(title)}&body=${encodeURIComponent(text + "\n\n(The full report was downloaded to your device — attach it to this email.)")}`;
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return; // user dismissed the share sheet
+      console.error(err);
+      toast("Couldn't open the share sheet. The report was downloaded instead.", "error");
+      downloadStudentReport();
+    }
   }
 
   /* ======================================================
@@ -794,6 +928,8 @@
     $("#report-month").addEventListener("change", (e) => { if (e.target.value) { reportMonth = e.target.value; renderReport(); } });
     $("#report-export").addEventListener("click", exportReportCSV);
     $("#report-print").addEventListener("click", () => window.print());
+    $("#profile-download").addEventListener("click", downloadStudentReport);
+    $("#profile-share").addEventListener("click", shareStudentReport);
 
     $("#search-input").addEventListener("input", (e) => { query = e.target.value.trim(); render(); });
     $$(".filter-btn").forEach((b) => b.addEventListener("click", () => {

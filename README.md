@@ -19,6 +19,8 @@ A beautiful, easy attendance tracker for Atharv Gurukul teachers.
 4. **Student profile & history**: tap any student to open a profile with their attendance rate, a month-by-month breakdown, and every day they were Here or Absent.
 5. **Monthly report**: a printable, exportable report for the whole class — one row per student, one column per day of the chosen month, with per-student and class totals.
 
+6. **Download & share a student report**: from a student's profile, download a tidy printable report (open it to save as PDF) or share it straight to WhatsApp, email, etc. via your device's share sheet.
+
 ## Run it
 ```bash
 python3 -m http.server 8000
