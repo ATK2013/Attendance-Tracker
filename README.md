@@ -11,10 +11,13 @@ A beautiful, easy attendance tracker for Atharv Gurukul teachers.
 - **Live stats**: totals, present, absent and today's attendance ring.
 - **Search and filters**: All, Here, Absent or Unmarked.
 
-### Three extra features
+### Extra features
 1. **Mark all here (with Undo)**: mark the whole class present in one tap, then flip only the absentees. Undo restores the previous marks.
 2. **Attendance insights**: each student's overall attendance %, a 7-day class trend chart (tap a bar to jump to that day), and a **Needs attention** list of students below 75%.
 3. **Export to CSV**: download the full register (students × dates, P/A, totals and %) to open in Excel or Google Sheets.
+
+4. **Student profile & history**: tap any student to open a profile with their attendance rate, a month-by-month breakdown, and every day they were Here or Absent.
+5. **Monthly report**: a printable, exportable report for the whole class — one row per student, one column per day of the chosen month, with per-student and class totals.
 
 ## Run it
 ```bash
