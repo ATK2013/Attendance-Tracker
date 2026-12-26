@@ -457,6 +457,161 @@
     toast(`Exported ${state.students.length} students × ${dates.length} days`, "success");
   }
 
+  /* ---------- Month helpers ---------- */
+  const monthKey = (iso) => iso.slice(0, 7);                       // "YYYY-MM"
+  const monthOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+  const daysInMonth = (ym) => { const [y, m] = ym.split("-").map(Number); return new Date(y, m, 0).getDate(); };
+  const monthLabel = (ym) => { const [y, m] = ym.split("-").map(Number); return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" }); };
+  const csvCell = (v) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+
+  function downloadCSV(filename, rows) {
+    const csv = "﻿" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: filename });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /* ---------- Extra feature 4: Student profile + attendance history ---------- */
+  function openProfile(id) {
+    const student = state.students.find((s) => s.id === id);
+    if (!student) return;
+
+    // All this student's records, newest first.
+    const history = Object.keys(state.attendance)
+      .filter((d) => state.attendance[d][id] === "present" || state.attendance[d][id] === "absent")
+      .sort((a, b) => b.localeCompare(a))
+      .map((d) => ({ date: d, status: state.attendance[d][id] }));
+
+    const present = history.filter((h) => h.status === "present").length;
+    const absent = history.length - present;
+    const rate = history.length ? Math.round((present / history.length) * 100) : null;
+
+    // Per-month breakdown, newest month first.
+    const byMonth = {};
+    history.forEach((h) => {
+      const k = monthKey(h.date);
+      (byMonth[k] = byMonth[k] || { present: 0, absent: 0 })[h.status]++;
+    });
+    const months = Object.keys(byMonth).sort((a, b) => b.localeCompare(a));
+
+    $("#profile-avatar").style.cssText = avatarStyle(student.name);
+    $("#profile-avatar").textContent = initials(student.name);
+    $("#profile-name").textContent = student.name;
+    $("#profile-sub").textContent = currentClass() ? currentClass().name : "";
+
+    $("#profile-tiles").innerHTML = `
+      <div class="ptile"><span class="pt-val ${rate != null && rate < RISK_THRESHOLD ? "warn" : "good"}">${rate == null ? "—" : rate + "%"}</span><span class="pt-label">Attendance</span></div>
+      <div class="ptile"><span class="pt-val good">${present}</span><span class="pt-label">Present</span></div>
+      <div class="ptile"><span class="pt-val bad">${absent}</span><span class="pt-label">Absent</span></div>
+      <div class="ptile"><span class="pt-val">${history.length}</span><span class="pt-label">Days marked</span></div>`;
+
+    $("#profile-months").innerHTML = months.length
+      ? `<p class="mini-title">By month</p>` + months.map((k) => {
+          const m = byMonth[k], t = m.present + m.absent, r = t ? Math.round((m.present / t) * 100) : 0;
+          return `<div class="pmonth"><span class="pm-name">${esc(monthLabel(k))}</span>
+            <span class="pm-bar ${r < RISK_THRESHOLD ? "low" : ""}"><i style="width:${r}%"></i></span>
+            <span class="pm-rate">${r}%</span><span class="pm-days">${m.present}/${t}</span></div>`;
+        }).join("")
+      : "";
+
+    $("#profile-history").innerHTML = history.length
+      ? `<p class="mini-title">Every day recorded</p><ul class="phist">` + history.map((h) =>
+          `<li class="ph-row ${h.status}"><span class="ph-date">${esc(prettyDate(h.date))}</span>
+            <span class="ph-badge">${h.status === "present" ? ICON.check + "Here" : ICON.x + "Absent"}</span></li>`
+        ).join("") + `</ul>`
+      : `<div class="empty"><h4>No attendance yet</h4><p>Mark ${esc(student.name.split(" ")[0])} Here or Absent to start a history.</p></div>`;
+
+    $("#profile-dialog").showModal();
+  }
+
+  /* ---------- Extra feature 5: Monthly report for all students ---------- */
+  let reportMonth = monthOf(new Date());
+
+  function renderReport() {
+    const ym = reportMonth;
+    const n = daysInMonth(ym);
+    const [y, m] = ym.split("-").map(Number);
+    const students = sortedStudents();
+    $("#report-month").value = ym;
+    $("#report-title-month").textContent = monthLabel(ym);
+    $("#report-class").textContent = currentClass() ? currentClass().name : "";
+
+    if (!students.length) {
+      $("#report-body").innerHTML = `<div class="empty"><h4>No students</h4><p>Add students to this class to build a report.</p></div>`;
+      return;
+    }
+
+    const dayCols = Array.from({ length: n }, (_, i) => i + 1);
+    const iso = (day) => `${y}-${pad(m)}-${pad(day)}`;
+    const isWeekend = (day) => { const wd = new Date(y, m - 1, day).getDay(); return wd === 0 || wd === 6; };
+
+    // Totals per student for the month.
+    let classPresent = 0, classMarked = 0;
+    const rowData = students.map((s) => {
+      let p = 0, a = 0;
+      dayCols.forEach((day) => {
+        const st = state.attendance[iso(day)] && state.attendance[iso(day)][s.id];
+        if (st === "present") p++; else if (st === "absent") a++;
+      });
+      classPresent += p; classMarked += p + a;
+      return { s, p, a, rate: p + a ? Math.round((p / (p + a)) * 100) : null };
+    });
+    const classRate = classMarked ? Math.round((classPresent / classMarked) * 100) : null;
+
+    const head = `<tr><th class="sticky-col">Student</th>${dayCols.map((d) =>
+      `<th class="${isWeekend(d) ? "we" : ""}">${d}</th>`).join("")}<th>P</th><th>A</th><th>%</th></tr>`;
+
+    const body = rowData.map(({ s, p, a, rate }) => {
+      const cells = dayCols.map((day) => {
+        const st = state.attendance[iso(day)] && state.attendance[iso(day)][s.id];
+        const mark = st === "present" ? "P" : st === "absent" ? "A" : "";
+        return `<td class="cell ${st || ""} ${isWeekend(day) ? "we" : ""}" title="${esc(prettyDate(iso(day)))}">${mark}</td>`;
+      }).join("");
+      return `<tr><th class="sticky-col" title="${esc(s.name)}">${esc(s.name)}</th>${cells}
+        <td class="num good">${p}</td><td class="num bad">${a}</td>
+        <td class="num ${rate != null && rate < RISK_THRESHOLD ? "warn" : ""}">${rate == null ? "—" : rate + "%"}</td></tr>`;
+    }).join("");
+
+    const foot = `<tr class="report-total"><th class="sticky-col">Class average</th>
+      <td colspan="${n}"></td><td class="num">${classPresent}</td>
+      <td class="num">${classMarked - classPresent}</td><td class="num">${classRate == null ? "—" : classRate + "%"}</td></tr>`;
+
+    $("#report-body").innerHTML =
+      `<div class="report-scroll"><table class="report-table"><thead>${head}</thead><tbody>${body}${foot}</tbody></table></div>
+       <p class="report-legend"><span class="lg present">P</span> Present <span class="lg absent">A</span> Absent <span class="lg we-chip"></span> Weekend · blank = not marked</p>`;
+  }
+
+  function openReport() {
+    reportMonth = monthOf(new Date());
+    renderReport();
+    $("#report-dialog").showModal();
+  }
+
+  function exportReportCSV() {
+    const ym = reportMonth, n = daysInMonth(ym);
+    const [y, m] = ym.split("-").map(Number);
+    const students = sortedStudents();
+    if (!students.length) return toast("No students to export.");
+    const iso = (day) => `${y}-${pad(m)}-${pad(day)}`;
+    const days = Array.from({ length: n }, (_, i) => i + 1);
+    const rows = [[`Monthly report — ${monthLabel(ym)}${currentClass() ? " — " + currentClass().name : ""}`],
+      ["Student", ...days.map(String), "Present", "Absent", "Attendance %"]];
+    students.forEach((s) => {
+      let p = 0, a = 0;
+      const cells = days.map((day) => {
+        const st = state.attendance[iso(day)] && state.attendance[iso(day)][s.id];
+        if (st === "present") { p++; return "P"; }
+        if (st === "absent") { a++; return "A"; }
+        return "";
+      });
+      rows.push([s.name, ...cells, p, a, p + a ? Math.round((p / (p + a)) * 100) + "%" : ""]);
+    });
+    const slug = (currentClass() ? currentClass().name : "report").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "report";
+    downloadCSV(`atharv-gurukul-${slug}-${ym}.csv`, rows);
+    toast("Monthly report exported", "success");
+  }
+
   /* ======================================================
      Rendering
      ====================================================== */
@@ -519,11 +674,13 @@
         : `<span class="s-bar ${low ? "low" : ""}"><i style="width:${st.rate}%"></i></span>${st.rate}% · ${st.present}/${st.total} days`;
       return `
         <li class="student ${status ? "is-" + status : ""}" data-id="${esc(s.id)}" style="animation-delay:${Math.min(i, 12) * 25}ms">
-          <div class="s-avatar" style="${avatarStyle(s.name)}">${esc(initials(s.name))}</div>
-          <div class="s-main">
-            <div class="s-name" title="${esc(s.name)}">${esc(s.name)}</div>
-            <div class="s-meta">${meta}${low ? '<span class="badge-risk">Low</span>' : ""}</div>
-          </div>
+          <button class="s-open" data-action="open" aria-label="Open ${esc(s.name)}'s attendance history">
+            <div class="s-avatar" style="${avatarStyle(s.name)}">${esc(initials(s.name))}</div>
+            <div class="s-main">
+              <div class="s-name" title="${esc(s.name)}">${esc(s.name)} <svg class="s-open-ico" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></div>
+              <div class="s-meta">${meta}${low ? '<span class="badge-risk">Low</span>' : ""}</div>
+            </div>
+          </button>
           <div class="toggle" role="group" aria-label="Attendance for ${esc(s.name)}">
             <button class="t-present ${status === "present" ? "on" : ""}" data-action="present" aria-pressed="${status === "present"}">${ICON.check}<span>Here</span></button>
             <button class="t-absent ${status === "absent" ? "on" : ""}" data-action="absent" aria-pressed="${status === "absent"}">${ICON.x}<span>Absent</span></button>
@@ -624,6 +781,7 @@
       if (!btn) return;
       const id = btn.closest(".student").dataset.id;
       const action = btn.dataset.action;
+      if (action === "open") return openProfile(id);
       if (action === "delete") return removeStudent(id);
       // Tapping the active choice again clears it (handy for mistakes)
       const current = statusOf(selectedDate, id);
@@ -632,6 +790,10 @@
 
     $("#mark-all-btn").addEventListener("click", markAllPresent);
     $("#export-btn").addEventListener("click", exportCSV);
+    $("#report-btn").addEventListener("click", openReport);
+    $("#report-month").addEventListener("change", (e) => { if (e.target.value) { reportMonth = e.target.value; renderReport(); } });
+    $("#report-export").addEventListener("click", exportReportCSV);
+    $("#report-print").addEventListener("click", () => window.print());
 
     $("#search-input").addEventListener("input", (e) => { query = e.target.value.trim(); render(); });
     $$(".filter-btn").forEach((b) => b.addEventListener("click", () => {
