@@ -495,3 +495,5 @@ input { font: inherit; color: inherit; }
   .report-head { padding-right: 36px; }
   .dialog-lg, .dialog-xl { padding: 20px; }
 }
+
+.profile-actions { flex-wrap: wrap; }
